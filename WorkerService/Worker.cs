@@ -1,0 +1,110 @@
+﻿using System.Diagnostics;
+using Core.Entities;
+using Infrastructure.Extractors;
+using Infrastructure.Loaders;
+using Infrastructure.Transformers;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
+
+namespace WorkerService;
+
+public class ETLWorkerService : BackgroundService
+{
+    private readonly ILogger<ETLWorkerService> _logger;
+    private readonly IConfiguration _config;
+
+    public ETLWorkerService(ILogger<ETLWorkerService> logger, IConfiguration config)
+    {
+        _logger = logger;
+        _config = config;
+    }
+
+    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+    {
+        try
+        {
+            var stopwatch = Stopwatch.StartNew();
+            _logger.LogInformation("[ETL] Iniciando proceso ETL...");
+
+            string conn = _config.GetConnectionString("SalesDB")!;
+            string csvCustomers = _config["CsvPaths:Customers"]!;
+            string csvProducts = _config["CsvPaths:Products"]!;
+            string csvOrders = _config["CsvPaths:Orders"]!;
+            string csvOrderDetails = _config["CsvPaths:OrderDetails"]!;
+
+            var loader = new DataLoader(conn);
+            var httpClient = new HttpClient();
+
+            // Extraccion desde CSV
+            _logger.LogInformation("[ETL] Extrayendo datos desde archivos CSV...");
+
+            var csvTimer = Stopwatch.StartNew();
+
+            var customerExtractor = new CsvExtractor<Customer>(csvCustomers);
+            var productExtractor = new CsvExtractor<Product>(csvProducts);
+            var orderExtractor = new CsvExtractor<Order>(csvOrders);
+            var orderDetailExtractor = new CsvExtractor<OrderDetail>(csvOrderDetails);
+
+            var customers = (await customerExtractor.ExtractAsync(stoppingToken)).ToList();
+            _logger.LogInformation("[ETL] Carga de {table} completada. {count} registros procesados.", "customers", customers.Count);
+            var products = (await productExtractor.ExtractAsync(stoppingToken)).ToList();
+            _logger.LogInformation("[ETL] Carga de {table} completada. {count} registros procesados.", "products", products.Count);
+            var orders = (await orderExtractor.ExtractAsync(stoppingToken)).ToList();
+            _logger.LogInformation("[ETL] Carga de {table} completada. {count} registros procesados.", "orders", orders.Count);
+            var details = (await orderDetailExtractor.ExtractAsync(stoppingToken)).ToList();
+            _logger.LogInformation("[ETL] Carga de {table} completada. {count} registros procesados.", "details", details.Count);
+
+            csvTimer.Stop();
+            _logger.LogInformation("[ETL] CSV extraído: {cust} clientes, {prod} productos, {ord} órdenes, {det} detalles en {time} ms.",
+                customers.Count, products.Count, orders.Count, details.Count, csvTimer.ElapsedMilliseconds);
+
+            // === EXTRACCIÓN DESDE API ===
+            _logger.LogInformation("[ETL] Extrayendo datos desde APIs externas...");
+
+            var apiTimer = Stopwatch.StartNew();
+            var productsApiExtractor = new Infrastructure.Extractors.ProductsApiExtractor(httpClient);
+
+            var apiProducts = (await productsApiExtractor.ExtractAsync(stoppingToken)).ToList();
+
+            apiTimer.Stop();
+            _logger.LogInformation("[ETL] API extraída: {cust} clientes, {prod} productos en {time} ms.",
+                apiProducts.Count, apiTimer.ElapsedMilliseconds);
+
+            // Unir CSV + API
+            products.AddRange(apiProducts);
+
+            // Limpieza y normalización de datos
+            _logger.LogInformation("[ETL] Limpieza y normalización de datos...");
+
+            var cleanTimer = Stopwatch.StartNew();
+
+            customers = DataCleaner.CleanCustomers(customers).ToList();
+            products = DataCleaner.CleanProducts(products).ToList();
+            orders = DataCleaner.CleanOrders(orders).ToList();
+            details = DataCleaner.CleanOrderDetails(details).ToList();
+
+            cleanTimer.Stop();
+            _logger.LogInformation("[ETL] Datos limpios en {time} ms.", cleanTimer.ElapsedMilliseconds);
+
+            // Carga a la base de datos
+            _logger.LogInformation("[ETL] Cargando datos en la base de datos...");
+
+            var loadTimer = Stopwatch.StartNew();
+
+            await loader.LoadAsync(customers, "customers", stoppingToken);
+            await loader.LoadAsync(products, "products", stoppingToken);
+            await loader.LoadAsync(orders, "orders", stoppingToken);
+            await loader.LoadAsync(details, "order_details", stoppingToken);
+
+            loadTimer.Stop();
+            _logger.LogInformation("[ETL] Carga completada en {time} ms.", loadTimer.ElapsedMilliseconds);
+
+            stopwatch.Stop();
+            _logger.LogInformation("[ETL] Proceso ETL completado correctamente en {time} segundos.", stopwatch.Elapsed.TotalSeconds);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "[ETL] Error en el proceso ETL.");
+        }
+    }
+}
