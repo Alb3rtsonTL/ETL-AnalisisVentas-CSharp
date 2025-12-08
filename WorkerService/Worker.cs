@@ -28,7 +28,7 @@ public class ETLWorkerService : BackgroundService
 
             //  Conexiones
             string connSales = _config.GetConnectionString("SalesDB")!;
-            string connDW = _config.GetConnectionString("DW")!;
+            string connDW = _config.GetConnectionString("SalesDW")!;
 
             string csvCustomers = _config["CsvPaths:Customers"]!;
             string csvProducts = _config["CsvPaths:Products"]!;
